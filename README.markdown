@@ -971,6 +971,8 @@ If you need primitive fields where you can detect set/unset, see [Wrapper Types]
 
 `ts-proto` follows the Protobuf rules, and always returns default values for unsets fields when decoding, while omitting them from the output when serialized in binary format.
 
+For fields represented as generated message objects, repeated occurrences of a singular message field merge recursively: explicitly encoded scalars replace earlier values, repeated fields append, and omitted fields retain their earlier values. Oneof message members merge only across uninterrupted occurrences of the same member. This does not change the decoding of fields mapped to JavaScript values, such as wrappers, dates, or Mongo ObjectId.
+
 ```protobuf
 syntax = "proto3";
 message Foo {

@@ -858,7 +858,7 @@ function makeMessageFns(
     }
     if (options.outputEncodeMethods === true || options.outputEncodeMethods === "decode-only") {
       commonStaticMembers.push(code`
-        decode(input: ${BinaryReader} | Uint8Array, length?: number): T;
+        decode(input: ${BinaryReader} | Uint8Array, length?: number, base?: T): T;
       `);
       if (options.outputExtensions && options.unknownFields) {
         extensionStaticMembers.push(code`
@@ -1545,7 +1545,17 @@ function generateBaseInstanceFactory(
   `;
 }
 
-function getDecodeReadSnippet(ctx: Context, field: FieldDescriptorProto) {
+// Mapped values do not retain the original message representation needed for merging.
+function isMergeableMessage(ctx: Context, field: FieldDescriptorProto): boolean {
+  return (
+    isMessage(field) &&
+    !isValueType(ctx, field) &&
+    !(isTimestamp(field) && ctx.options.useDate !== DateOption.TIMESTAMP) &&
+    !(isObjectId(field) && ctx.options.useMongoObjectId)
+  );
+}
+
+function getDecodeReadSnippet(ctx: Context, field: FieldDescriptorProto, base?: Code) {
   const { options, utils } = ctx;
 
   let readSnippet: Code;
@@ -1614,11 +1624,13 @@ function getDecodeReadSnippet(ctx: Context, field: FieldDescriptorProto) {
     readSnippet = code`${utils.fromProtoObjectId}(${type}.decode(reader, reader.uint32()))`;
   } else if (isMessage(field)) {
     const decode = getMessageMethod(ctx, field.typeName, "decode");
-
+    const target = base ? code`(${base}) ?? undefined` : undefined;
     if (field.type == FieldDescriptorProto_Type.TYPE_GROUP) {
-      readSnippet = code`${decode}(reader)`;
+      readSnippet = target ? code`${decode}(reader, undefined, ${target})` : code`${decode}(reader)`;
     } else {
-      readSnippet = code`${decode}(reader, reader.uint32())`;
+      readSnippet = target
+        ? code`${decode}(reader, reader.uint32(), ${target})`
+        : code`${decode}(reader, reader.uint32())`;
     }
   } else {
     throw new Error(`Unhandled field ${field}`);
@@ -1634,6 +1646,7 @@ function generateEmptyDecode(ctx: Context, fullName: string): Code {
     ${messageMethodHead(ctx.options, fullName, "decode")}(
       _: ${BinaryReader} | Uint8Array,
       length?: number,
+      _base?: ${fullName},
     ): ${fullName} {
       throw new Error('decode not generated for ${fullName}');
     }
@@ -1657,6 +1670,7 @@ function generateDecode(ctx: Context, fullName: string, messageDesc: DescriptorP
     ${messageMethodHead(options, fullName, "decode")}(
       input: ${BinaryReader} | Uint8Array,
       length?: number,
+      base?: ${fullName},
     ): ${fullName} {
       const reader = input instanceof ${BinaryReader} ? input : new ${BinaryReader}(input);
       const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
@@ -1668,7 +1682,7 @@ function generateDecode(ctx: Context, fullName: string, messageDesc: DescriptorP
         const end = length === undefined ? reader.len : reader.pos + length;
   `);
 
-  chunks.push(code`const message = ${createBase}${maybeAsAny(options)};`);
+  chunks.push(code`const message = (base ?? ${createBase})${maybeAsAny(options)};`);
 
   // start the tag loop
   chunks.push(code`
@@ -1691,7 +1705,20 @@ function generateDecode(ctx: Context, fullName: string, messageDesc: DescriptorP
     `;
 
     // get a generic 'reader.doSomething' bit that is specific to the basic type
-    const readSnippet = getDecodeReadSnippet(ctx, field);
+    let base: Code | undefined;
+    if (isMergeableMessage(ctx, field) && !isRepeated(field)) {
+      if (isWithinOneOfThatShouldBeUnion(options, field)) {
+        const oneof = getPropertyAccessor(
+          "message",
+          maybeSnakeToCamel(messageDesc.oneofDecl[field.oneofIndex].name, options),
+        );
+        const value = oneofValueName(fieldName, options);
+        base = code`${oneof}?.$case === '${fieldName}' ? ${oneof}.${value} : undefined`;
+      } else {
+        base = code`${messageProperty}`;
+      }
+    }
+    const readSnippet = getDecodeReadSnippet(ctx, field, base);
 
     // and then use the snippet to handle repeated fields if necessary
     const initializerNecessary =
@@ -1798,8 +1825,27 @@ function generateDecode(ctx: Context, fullName: string, messageDesc: DescriptorP
         ${oneofNameWithMessage} = { $case: '${fieldName}', ${valueName}: ${readSnippet} };
       `);
     } else {
+      const clearOneof =
+        isWithinOneOf(field) && !field.proto3Optional
+          ? joinCode(
+              messageDesc.field
+                .filter(
+                  (other) =>
+                    other !== field &&
+                    other.oneofIndex === field.oneofIndex &&
+                    isWithinOneOf(other) &&
+                    isMergeableMessage(ctx, other),
+                )
+                .map(
+                  (other) =>
+                    code`${getPropertyAccessor("message", getFieldName(other, options))} = ${nullOrUndefined(options)};`,
+                ),
+              { on: "\n" },
+            )
+          : code``;
       chunks.push(code`
         ${tagCheck}
+        ${clearOneof}
         ${messageProperty} = ${readSnippet};
       `);
     }
